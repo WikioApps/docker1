@@ -1,13 +1,13 @@
 """Offline image checks. Does not authenticate to Telegram or send messages."""
 
 from hashlib import sha256
+from asyncio import sleep
 import importlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-import time
 from urllib.request import urlopen
 
 sys.path.insert(0, "/usr/src/app")
@@ -19,6 +19,7 @@ os.environ.update(
     DATABASE_URL="",
     USE_HYPER="false",
     QUEUE_UPLOAD="1",
+    WEB_ACCESS_PASSWORD="offline test with spaces; $literal",
 )
 
 from bot.core.config_manager import BinConfig, Config
@@ -61,27 +62,35 @@ subprocess.run([sys.executable, "update.py"], check=True, timeout=15)
 assert Path("LICENSE").is_file()
 assert sha256(Path("requirements.txt").read_bytes()).hexdigest() == before
 
-# Exercise the real web application on the hosting PORT, with upstream's external
-# service connections disabled only for this offline test.
-port = int(os.environ["PORT"])
-with subprocess.Popen([
-    sys.executable, "-m", "uvicorn", "web.wserver:app", "--host", "0.0.0.0",
-    "--port", str(port), "--lifespan", "off",
-]) as server:
+# Exercise the actual service bootstrap without logging in to Telegram. Network
+# access is disabled by docker run, but localhost RPC/HTTP services are real.
+from bot import bot_loop
+from bot.core.startup import load_configurations
+from bot.core.torrent_manager import TorrentManager
+
+
+async def check_services():
+    Config.DISABLE_STREAM = True  # Stream requests require a live Telegram client.
+    Config.DISABLE_JD = True
+    Config.DISABLE_NZB = True
     try:
-        for attempt in range(60):
-            if server.poll() is not None:
-                raise RuntimeError("Web process exited before becoming ready")
+        await load_configurations()
+        assert await TorrentManager.aria2.getVersion()
+        assert await TorrentManager.qbittorrent.app.version()
+        port = int(os.environ["PORT"])
+        for attempt in range(80):
             try:
                 with urlopen(f"http://127.0.0.1:{port}/", timeout=1) as response:
                     assert response.status == 200
                 break
             except OSError:
-                time.sleep(0.25)
+                await sleep(0.25)
         else:
             raise RuntimeError("Web server never became ready")
         subprocess.run([sys.executable, "/opt/wzmlx/healthcheck.py"], check=True)
     finally:
-        server.terminate()
-        server.wait(timeout=10)
+        await TorrentManager.close_all()
+
+
+bot_loop.run_until_complete(check_services())
 print("Offline image checks passed; a live Telegram transfer is still required.")

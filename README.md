@@ -138,8 +138,9 @@ traceback require different fixes; do not assume every restart is a Docker error
 ## Checks and source changes
 
 CI checks dependency consistency, Telegram uploader imports, the bundled download
-and media executables, environment precedence, the web HTTP response, custom
-port behavior, nonroot group-0 execution and missing-configuration errors.
+and media executables, environment precedence, actual Aria2/qBittorrent/Gunicorn
+startup, the web HTTP response, custom port behavior, nonroot group-0 execution
+and missing-configuration errors.
 The image checks run without network access or Telegram credentials.
 
 `container/patch_upstream.py` applies narrowly checked changes during the image

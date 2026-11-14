@@ -43,6 +43,10 @@ def patch(root):
         root, "bot/core/startup.py", "cp .netrc /root/.netrc",
         'cp .netrc "$HOME/.netrc"',
     )
+    replace_checked(
+        root, "bot/core/startup.py", "chmod +x setpkgs.sh && ./setpkgs.sh",
+        "bash ./setpkgs.sh",
+    )
     # Pass web passwords through the environment, not through shell interpolation.
     replace_checked(
         root, "bot/core/startup.py",
