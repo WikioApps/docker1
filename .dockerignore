@@ -1,0 +1,14 @@
+# Only build inputs; never send local credentials or downloads to the builder.
+*
+!.upstream/
+!.upstream/**
+!container/
+!container/**
+.upstream/.github
+.upstream/config.py
+.upstream/config.env
+.upstream/.env
+.upstream/*.session*
+.upstream/downloads
+.upstream/accounts
+**/__pycache__

@@ -1,0 +1,20 @@
+services:
+  wzmlx:
+    image: ${WZML_IMAGE:-vs69/wzmlx:latest}
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8080:${PORT:-8080}"
+    volumes:
+      - downloads:/usr/src/app/downloads
+      - accounts:/usr/src/app/accounts
+    stop_grace_period: 45s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  downloads:
+  accounts:
