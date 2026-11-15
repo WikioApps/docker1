@@ -1,6 +1,0 @@
-{
-  "kind": "service",
-  "runtime": "container",
-  "image": "vs69/wzmlx:latest",
-  "port": 8080
-}

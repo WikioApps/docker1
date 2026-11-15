@@ -27,16 +27,10 @@ on:
     branches: [main]
     paths:
       - Dockerfile
-      - .dockerignore
-      - container/**
-      - tests/**
       - .github/workflows/build.yml
   pull_request:
     paths:
       - Dockerfile
-      - .dockerignore
-      - container/**
-      - tests/**
       - .github/workflows/build.yml
 
 permissions:
@@ -84,11 +78,97 @@ jobs:
         id: source
         run: echo "sha=$(git -C .upstream rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Test runtime configuration and check upstream patches
+      - name: Verify the repository contains exactly two files
         run: |
-          python3 -m unittest discover -s tests -v
-          python3 container/patch_upstream.py .upstream
-          python3 -m compileall -q container
+          python3 - <<'PY'
+          import subprocess
+          expected = {"Dockerfile", ".github/workflows/build.yml"}
+          actual = set(subprocess.check_output(["git", "ls-files"], text=True).splitlines())
+          assert actual == expected, f"Unexpected repository files: {actual ^ expected}"
+          PY
+
+      - name: Test embedded runtime configuration and upstream patches
+        run: |
+          python3 - <<'PY'
+          import ast
+          from pathlib import Path
+          import re
+          import types
+          import unittest
+
+          # Read the exact embedded code that Docker will place inside the image.
+          blocks = dict(re.findall(
+              r"(?ms)^COPY <<'([A-Z_]+)' /opt/wzmlx/[^\n]+\n(.*?)^\1\n",
+              Path("Dockerfile").read_text(),
+          ))
+          assert set(blocks) == {"WZML_PATCH_PY", "WZML_RUNTIME_PY", "WZML_HEALTH_PY"}
+          for name, source in blocks.items():
+              ast.parse(source, filename=name)
+          patcher = types.ModuleType("wzmlx_patches")
+          exec(compile(blocks["WZML_PATCH_PY"], "embedded-patches", "exec"), patcher.__dict__)
+          patcher.patch(Path(".upstream").resolve())
+          runtime = types.ModuleType("wzmlx_runtime")
+          exec(compile(blocks["WZML_RUNTIME_PY"], "embedded-runtime", "exec"), runtime.__dict__)
+
+          class RuntimeTests(unittest.TestCase):
+              def env(self, **overrides):
+                  return dict(
+                      BOT_TOKEN="123456:TEST_ONLY_NOT_A_REAL_TOKEN", OWNER_ID="123456",
+                      TELEGRAM_API="123456", TELEGRAM_HASH="0" * 32, **overrides
+                  )
+
+              def test_defaults(self):
+                  env = self.env()
+                  runtime.configure(env)
+                  self.assertEqual(env["PORT"], "8080")
+                  self.assertEqual(env["STREAM_PORT"], "8091")
+                  self.assertEqual(env["WZML_MAX_TRANSMISSIONS"], "2")
+
+              def test_hosting_port_8091_moves_stream_service(self):
+                  env = self.env(PORT="8091")
+                  runtime.configure(env)
+                  self.assertEqual(env["STREAM_PORT"], "8092")
+
+              def test_hosting_port_8081_moves_rclone_service(self):
+                  env = self.env(PORT="8081")
+                  runtime.configure(env)
+                  self.assertEqual(env["RCLONE_SERVE_PORT"], "8082")
+
+              def test_custom_ports_and_transmission_limit(self):
+                  env = self.env(PORT="7860", STREAM_PORT="9091", WZML_MAX_TRANSMISSIONS="4")
+                  runtime.configure(env)
+                  self.assertEqual(env["PORT"], "7860")
+                  self.assertEqual(env["STREAM_PORT"], "9091")
+                  self.assertEqual(env["WZML_MAX_TRANSMISSIONS"], "4")
+
+              def test_invalid_and_conflicting_ports(self):
+                  for values in (
+                      {"PORT": "bad"}, {"PORT": "0"}, {"PORT": "65536"},
+                      {"PORT": "6800"}, {"PORT": "8070"}, {"PORT": "8090"},
+                      {"PORT": "8091", "STREAM_PORT": "8091"},
+                      {"STREAM_PORT": "8081", "RCLONE_SERVE_PORT": "8081"},
+                  ):
+                      with self.subTest(values=values), self.assertRaises(ValueError):
+                          runtime.configure(self.env(**values))
+
+              def test_missing_credentials_name_keys_only(self):
+                  with self.assertRaisesRegex(ValueError, "Missing required environment variables"):
+                      runtime.configure({})
+
+              def test_bad_credentials_do_not_expose_values(self):
+                  for key, value in (("BOT_TOKEN", "secret_value"), ("OWNER_ID", "wrong"),
+                                     ("TELEGRAM_API", "-1"), ("TELEGRAM_HASH", "secret_value")):
+                      env = self.env()
+                      env[key] = value
+                      with self.subTest(key=key), self.assertRaises(ValueError) as caught:
+                          runtime.configure(env)
+                      self.assertNotIn(value, str(caught.exception))
+
+              def test_diagnostic_command_needs_no_bot_credentials(self):
+                  runtime.configure({}, validate_bot=False)
+
+          unittest.main(verbosity=2)
+          PY
 
   build:
     needs: resolve
@@ -120,7 +200,7 @@ jobs:
       - name: Build and load for testing
         uses: docker/build-push-action@v7
         with:
-          context: .
+          context: .upstream
           file: ./Dockerfile
           platforms: linux/${{ matrix.arch }}
           load: true
@@ -139,10 +219,111 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: |
+          cat > "$RUNNER_TEMP/wzmlx-smoke.py" <<'PY'
+          """Offline image checks. Does not authenticate to Telegram or send messages."""
+
+          from hashlib import sha256
+          from asyncio import sleep
+          import importlib
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          from urllib.request import urlopen
+
+          sys.path.insert(0, "/usr/src/app")
+          os.environ.update(
+              BOT_TOKEN="123456:TEST_ONLY_NOT_A_REAL_TOKEN",
+              OWNER_ID="123456",
+              TELEGRAM_API="123456",
+              TELEGRAM_HASH="0" * 32,
+              DATABASE_URL="",
+              USE_HYPER="false",
+              QUEUE_UPLOAD="1",
+              WEB_ACCESS_PASSWORD="offline test with spaces; $literal",
+          )
+
+          from bot.core.config_manager import BinConfig, Config
+
+          Config.load()
+          Config.load_dict({"USE_HYPER": True, "QUEUE_UPLOAD": 99, "OWNER_ID": 0})
+          assert Config.USE_HYPER is False, "Saved database settings overrode the environment"
+          assert Config.QUEUE_UPLOAD == 1
+          assert Config.OWNER_ID == 123456
+
+          for name in (
+              "wz_bin", "pyrogram", "uvloop", "magic", "gunicorn", "uvicorn.workers",
+              "bot.core.startup", "bot.core.handlers",
+              "bot.helper.mirror_leech_utils.upload_utils.telegram_uploader",
+              "web.wserver",
+          ):
+              importlib.import_module(name)
+              print(f"Import OK: {name}", flush=True)
+
+          from bot.core.tg_client import TgClient
+
+          client = TgClient.wztgClient("offline-smoke", bot_token=os.environ["BOT_TOKEN"])
+          assert client.max_concurrent_transmissions == 2
+
+          for name, flag in (
+              (BinConfig.ARIA2_NAME, "--version"),
+              (BinConfig.QBIT_NAME, "--version"),
+              (BinConfig.FFMPEG_NAME, "-version"),
+              (BinConfig.RCLONE_NAME, "version"),
+              ("7z", "i"),
+          ):
+              assert shutil.which(name), f"Missing executable: {name}"
+              result = subprocess.run([name, flag], capture_output=True, text=True, timeout=30)
+              if result.returncode:
+                  raise RuntimeError(f"{name} failed: {result.stderr[-2000:]}")
+              print(f"Executable OK: {name}", flush=True)
+
+          before = sha256(Path("requirements.txt").read_bytes()).hexdigest()
+          subprocess.run([sys.executable, "update.py"], check=True, timeout=15)
+          assert Path("LICENSE").is_file()
+          assert sha256(Path("requirements.txt").read_bytes()).hexdigest() == before
+
+          # Exercise the actual service bootstrap without logging in to Telegram. Network
+          # access is disabled by docker run, but localhost RPC/HTTP services are real.
+          from bot import bot_loop
+          from bot.core.startup import load_configurations
+          from bot.core.torrent_manager import TorrentManager
+
+
+          async def check_services():
+              Config.DISABLE_STREAM = True  # Stream requests require a live Telegram client.
+              Config.DISABLE_JD = True
+              Config.DISABLE_NZB = True
+              try:
+                  await load_configurations()
+                  assert await TorrentManager.aria2.getVersion()
+                  assert await TorrentManager.qbittorrent.app.version()
+                  port = int(os.environ["PORT"])
+                  for attempt in range(80):
+                      try:
+                          with urlopen(f"http://127.0.0.1:{port}/", timeout=1) as response:
+                              assert response.status == 200
+                          break
+                      except OSError:
+                          await sleep(0.25)
+                  else:
+                      raise RuntimeError("Web server never became ready")
+                  subprocess.run([sys.executable, "/opt/wzmlx/healthcheck.py"], check=True)
+              finally:
+                  await TorrentManager.close_all()
+
+
+          bot_loop.run_until_complete(check_services())
+          print("Offline image checks passed; a live Telegram transfer is still required.")
+          PY
+          chmod 644 "$RUNNER_TEMP/wzmlx-smoke.py"
           timeout 180s docker run --rm --network none --memory 2g \
-            "wzmlx-test:$ARCH" python /opt/wzmlx/smoke_check.py
+            --mount "type=bind,src=$RUNNER_TEMP/wzmlx-smoke.py,dst=/tmp/wzmlx-smoke.py,readonly" \
+            "wzmlx-test:$ARCH" python /tmp/wzmlx-smoke.py
           timeout 180s docker run --rm --network none --memory 2g --user 1000:0 -e PORT=8091 \
-            "wzmlx-test:$ARCH" python /opt/wzmlx/smoke_check.py
+            --mount "type=bind,src=$RUNNER_TEMP/wzmlx-smoke.py,dst=/tmp/wzmlx-smoke.py,readonly" \
+            "wzmlx-test:$ARCH" python /tmp/wzmlx-smoke.py
           set +e
           output=$(docker run --rm --network none "wzmlx-test:$ARCH" 2>&1)
           status=$?
